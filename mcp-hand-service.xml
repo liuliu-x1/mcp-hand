@@ -1,0 +1,18 @@
+<service>
+  <id>mcp-hand</id>
+  <name>mcp-hand MCP Bridge</name>
+  <description>mcp-hand local MCP bridge daemon (Gemini / Antigravity shared workspace)</description>
+  <executable>C:\Program Files\nodejs\node.exe</executable>
+  <arguments>client\daemon.mjs</arguments>
+  <workingdirectory>C:\Users\Yunpeng.Cao1\mcp-tools\mcp-hand</workingdirectory>
+  <logpath>C:\Users\Yunpeng.Cao1\mcp-tools\mcp-hand\.hand\logs</logpath>
+  <log mode="roll-by-size">
+    <sizeThreshold>10240</sizeThreshold>
+    <keepFiles>4</keepFiles>
+  </log>
+  <startmode>Automatic</startmode>
+  <delayedAutoStart>true</delayedAutoStart>
+  <onfailure action="restart" delay="10 sec"/>
+  <onfailure action="restart" delay="30 sec"/>
+  <onfailure action="restart" delay="60 sec"/>
+</service>
