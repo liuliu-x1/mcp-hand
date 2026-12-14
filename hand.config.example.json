@@ -29,5 +29,16 @@
     "decisionModel": "gemini-decision-1",
     "systemPrompt": "",
     "timeoutMs": 15000
+  },
+  "sharedContext": {
+    "enabled": true,
+    "progressFile": ""
+  },
+  "repoGuard": {
+    "enabled": false,
+    "codeRepoRoot": "",
+    "skillMdPath": "",
+    "readonlyRepos": [],
+    "protectedBranches": ["master", "release", "release-head", "uat", "sit"]
   }
 }

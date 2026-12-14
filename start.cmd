@@ -24,6 +24,14 @@ if not defined NODE_EXE (
   set "NODE_EXE=%~dp0.runtime\node\node.exe"
 )
 
+REM mcp-hand-autoupdate
+if /i not "%HAND_NO_UPDATE%"=="1" (
+  if exist "updater.mjs" (
+    call "%NODE_EXE%" "updater.mjs"
+    if errorlevel 10 echo [update] updated, starting new version...
+  )
+)
+
 echo ==================================================
 echo   mcp-hand - local MCP bridge starting...
 echo   Browser will open automatically when ready.

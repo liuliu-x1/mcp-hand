@@ -12,6 +12,7 @@
  */
 import fs from "node:fs";
 import path from "node:path";
+import { execFileSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 
 const ROOT = path.dirname(fileURLToPath(import.meta.url));
@@ -30,10 +31,15 @@ const FILES = [
   "start.cmd",
   "start.sh",
   "client/daemon.mjs",
+  "client/relay-tasks.mjs",
+  "client/shared-context.mjs",
+  "client/repo-guard.mjs",
   "client/review-engine.mjs",
   "client/reviewer.mjs",
   "client/ui.html",
   "worker/worker.mjs",
+  "worker/oauth.mjs",
+  "worker/admin.mjs",
   "worker/wrangler.toml"
 ];
 const STATE = path.join(ROOT, ".update-state.json");
@@ -240,6 +246,21 @@ function applyPatches() {
     if (cl && cl.length) saveState({ changelog: cl });
   } catch {}
 
+function hasLocalCustomizations() {
+  if (!fs.existsSync(path.join(ROOT, ".git"))) return false;
+  try {
+    const out = execFileSync("git", ["status", "--porcelain"], {
+      cwd: ROOT,
+      encoding: "utf8",
+      timeout: 3000,
+      windowsHide: true
+    }).trim();
+    return Boolean(out);
+  } catch {
+    return false;
+  }
+}
+
   if (!force && cmp(remote, local) <= 0) {
     say(`[update] 已是最新（${local}）`);
     patchStart();
@@ -249,6 +270,10 @@ function applyPatches() {
   }
   say(`[update] 发现新版本 ${local} → ${remote}${checkOnly ? "（仅检查）" : ""}`);
   if (checkOnly) process.exit(0);
+  if (!force && hasLocalCustomizations()) {
+    say("[update] 检测到本地存在未提交的定制改动，为防止覆盖已跳过自动更新（如需强制覆盖请加 --force）");
+    process.exit(0);
+  }
 
   // 1) 先全部下载到临时目录
   fs.rmSync(TMP, { recursive: true, force: true });

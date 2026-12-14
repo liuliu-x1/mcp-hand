@@ -4,6 +4,8 @@ hand.config.json
 
 # 运行态目录（审计日志、快照、回收站、历史记录、锁文件）
 .hand/
+.backup/
+.update-state.json
 *.log
 
 # Wrangler / Node 缓存与打包产物
