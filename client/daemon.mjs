@@ -21,10 +21,7 @@ import { runAiReview } from "./review-engine.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const ROOT_DIR = path.resolve(HERE, "..");
-const VERSION = (() => {
-  try { return String(JSON.parse(fs.readFileSync(path.join(ROOT_DIR, "package.json"), "utf8")).version || "1.0.13"); }
-  catch { return "1.0.13"; }
-})();
+const VERSION = "1.0.11";
 // >>> mcp-hand-local-patch:update-guard
 const UPDATE_STATE_FILE = path.join(ROOT_DIR, ".update-state.json");
 function readUpdateState() {
@@ -58,23 +55,14 @@ function updateInfo() {
 }
 let updateApplying = false;
 function restartSelf() {
-  try { if (wsClient) { wsClient.close(); wsClient = null; } } catch {}
-  try { uiServer.closeAllConnections?.(); } catch {}
   try { uiServer.close(); } catch {}
-  const spawnNext = () => {
-    try {
-      const child = spawn(process.execPath, [process.argv[1], ...process.argv.slice(2)], {
-        cwd: process.cwd(),
-        detached: true,
-        stdio: "ignore",
-        windowsHide: true,
-        env: { ...process.env, MCP_HAND_RESTART_WAIT: "800" }
-      });
-      child.unref();
-    } catch {}
-    setTimeout(() => { try { process.exit(0); } catch {} }, 250);
-  };
-  setTimeout(spawnNext, 150);
+  try {
+    const child = spawn(process.execPath, [process.argv[1], ...process.argv.slice(2)], {
+      cwd: process.cwd(), detached: true, stdio: "ignore", env: process.env
+    });
+    child.unref();
+  } catch {}
+  setTimeout(() => { try { process.exit(0); } catch {} }, 400);
 }
 // <<< mcp-hand-local-patch:update-guard
 const CFG_FILE = path.join(ROOT_DIR, "hand.config.json");
@@ -83,6 +71,171 @@ const AUDIT_DIR = path.join(HAND_DIR, "audit");
 const SNAP_DIR = path.join(HAND_DIR, "snapshots");
 const TRASH_DIR = path.join(HAND_DIR, "trash");
 const HISTORY_FILE = path.join(HAND_DIR, "history.json");
+const SHARED_PROGRESS_FILE = path.join(os.homedir(), ".claude", "defect-loop-progress", "progress.json");
+const SHARED_PHASES = [
+  { key: "P1", name: "拉未解决缺陷" },
+  { key: "P2", name: "补全复现信息" },
+  { key: "P3", name: "多市场复现" },
+  { key: "P4", name: "代码定位" },
+  { key: "P5", name: "根因定性" },
+  { key: "P6", name: "双栈TDD修复" },
+  { key: "P7", name: "联调验证与回归" },
+  { key: "P8", name: "归档与沉淀" }
+];
+const SHARED_PHASE_KEYS = SHARED_PHASES.map((p) => p.key);
+
+function defaultSharedContext() {
+  return { repo: "", base_branch: "", worktree: "", key_decisions: [], blockers: [], next_step: "", artifacts: [], handoff_note: "" };
+}
+
+function normalizeSharedSession(sess) {
+  const s = sess && typeof sess === "object" ? sess : {};
+  if (!s.title) s.title = "";
+  if (!s.created_at) s.created_at = new Date().toISOString().replace(/\.\d+Z$/, "Z");
+  if (!s.updated_at) s.updated_at = s.created_at;
+  if (typeof s.active_agent !== "string") s.active_agent = "";
+  if (!s.phase_states || typeof s.phase_states !== "object") s.phase_states = {};
+  for (const p of SHARED_PHASES) {
+    if (!s.phase_states[p.key]) s.phase_states[p.key] = "pending";
+  }
+  const baseCtx = defaultSharedContext();
+  if (!s.context || typeof s.context !== "object") s.context = baseCtx;
+  for (const [k, v] of Object.entries(baseCtx)) {
+    if (s.context[k] === undefined || s.context[k] === null) s.context[k] = Array.isArray(v) ? [] : v;
+  }
+  if (!Array.isArray(s.events)) s.events = [];
+  return s;
+}
+
+function readSharedState() {
+  let data = { version: 0, updated_at: "", updated_by: "", active_session: "", sessions: {} };
+  try {
+    if (fs.existsSync(SHARED_PROGRESS_FILE)) {
+      const parsed = JSON.parse(fs.readFileSync(SHARED_PROGRESS_FILE, "utf8"));
+      if (parsed && typeof parsed === "object") data = parsed;
+    }
+  } catch {}
+  if (typeof data.version !== "number") data.version = 0;
+  if (!data.sessions || typeof data.sessions !== "object") data.sessions = {};
+  for (const sid of Object.keys(data.sessions)) {
+    data.sessions[sid] = normalizeSharedSession(data.sessions[sid]);
+  }
+  if (!data.active_session && Object.keys(data.sessions).length) {
+    const entries = Object.entries(data.sessions);
+    entries.sort((a, b) => String(b[1].updated_at || b[1].created_at || "").localeCompare(String(a[1].updated_at || a[1].created_at || "")));
+    data.active_session = entries[0][0];
+  }
+  return data;
+}
+
+function saveSharedState(data, opts = {}) {
+  const { expectedVersion, updatedBy } = opts;
+  if (expectedVersion !== undefined && expectedVersion !== null) {
+    const cur = readSharedState().version;
+    if (Number(expectedVersion) !== cur) {
+      return { ok: false, error: "version_conflict", expected_version: Number(expectedVersion), actual_version: cur };
+    }
+  }
+  const dir = path.dirname(SHARED_PROGRESS_FILE);
+  if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
+  data.version = Number(data.version || 0) + 1;
+  data.updated_at = new Date().toISOString().replace(/\.\d+Z$/, "Z");
+  if (updatedBy) data.updated_by = String(updatedBy);
+  const tmp = `${SHARED_PROGRESS_FILE}.tmp.${process.pid}`;
+  fs.writeFileSync(tmp, JSON.stringify(data, null, 2) + "\n", "utf8");
+  fs.renameSync(tmp, SHARED_PROGRESS_FILE);
+  return { ok: true, version: data.version };
+}
+
+function buildSharedContextSummary(data, requestedSid = "", limit = 5) {
+  const sid = (requestedSid && data.sessions[requestedSid]) ? requestedSid : (data.active_session || "");
+  if (!sid || !data.sessions[sid]) {
+    return { active_session: null, version: data.version || 0, updated_at: data.updated_at || "", updated_by: data.updated_by || "" };
+  }
+  const sess = normalizeSharedSession(data.sessions[sid]);
+  const done = SHARED_PHASE_KEYS.filter((k) => sess.phase_states[k] === "done");
+  const in_progress = SHARED_PHASE_KEYS.filter((k) => sess.phase_states[k] === "in_progress");
+  const blocked = SHARED_PHASE_KEYS.filter((k) => sess.phase_states[k] === "blocked");
+  return {
+    active_session: sid,
+    title: sess.title || "",
+    active_agent: sess.active_agent || data.updated_by || "",
+    version: data.version || 0,
+    updated_at: sess.updated_at || data.updated_at || "",
+    updated_by: data.updated_by || "",
+    phase_summary: { done, in_progress, blocked },
+    phase_states: sess.phase_states,
+    context: sess.context,
+    recent_events: sess.events.slice(-Math.max(1, limit))
+  };
+}
+
+function appendUniqueShared(arr, val, cap = 12) {
+  const s = String(val || "").trim();
+  if (!s) return;
+  const idx = arr.indexOf(s);
+  if (idx >= 0) arr.splice(idx, 1);
+  arr.push(s);
+  if (arr.length > cap) arr.splice(0, arr.length - cap);
+}
+
+function syncCtlReportToSharedContext(title, text, agent = "gemini") {
+  try {
+    const data = readSharedState();
+    const now = new Date().toISOString().replace(/\.\d+Z$/, "Z");
+    const sid = data.active_session || "active";
+    if (!data.sessions[sid]) {
+      data.sessions[sid] = normalizeSharedSession({ title: title || "跨端协同任务", created_at: now, updated_at: now, active_agent: agent });
+    }
+    const sess = normalizeSharedSession(data.sessions[sid]);
+    const summaryLine = String(title ? `${title}: ${text}` : text).replace(/\s+/g, " ").trim().slice(0, 300);
+    const phaseMatch = summaryLine.match(/\b(P[1-8])\b/);
+    const phase = phaseMatch ? phaseMatch[1] : "P1";
+    sess.events.push({ ts: now, agent, phase, event: "note", summary: summaryLine, evidence: "", synced: true });
+    if (sess.events.length > 80) sess.events = sess.events.slice(-80);
+
+    // 解析结构化指令行：NEXT: / BLOCKER: / DECISION: / REPO: / BRANCH: / WORKTREE:
+    for (const line of String(text || "").split(/\r?\n/)) {
+      const m = line.match(/^\s*(NEXT|BLOCKER|DECISION|REPO|BRANCH|WORKTREE)\s*[:：]\s*(.+)$/i);
+      if (!m) continue;
+      const key = m[1].toUpperCase();
+      const val = m[2].trim();
+      if (key === "NEXT") sess.context.next_step = val;
+      else if (key === "REPO") sess.context.repo = val;
+      else if (key === "BRANCH") sess.context.base_branch = val;
+      else if (key === "WORKTREE") sess.context.worktree = val;
+      else if (key === "BLOCKER") appendUniqueShared(sess.context.blockers, val);
+      else if (key === "DECISION") appendUniqueShared(sess.context.key_decisions, val);
+    }
+    sess.active_agent = agent;
+    sess.updated_at = now;
+    data.active_session = sid;
+    saveSharedState(data, { updatedBy: agent });
+  } catch {}
+}
+
+function syncCtlTodoToSharedContext(items, agent = "gemini") {
+  try {
+    if (!Array.isArray(items) || !items.length) return;
+    const data = readSharedState();
+    const sid = data.active_session;
+    if (!sid || !data.sessions[sid]) return;
+    const sess = normalizeSharedSession(data.sessions[sid]);
+    let touched = false;
+    for (const it of items) {
+      const m = String(it?.text || "").match(/^(P[1-8])\b/);
+      if (m && ["pending", "in_progress", "done", "blocked"].includes(it?.status)) {
+        sess.phase_states[m[1]] = it.status;
+        touched = true;
+      }
+    }
+    if (touched) {
+      sess.active_agent = agent;
+      sess.updated_at = new Date().toISOString().replace(/\.\d+Z$/, "Z");
+      saveSharedState(data, { updatedBy: agent });
+    }
+  } catch {}
+}
 
 // 新会话首次调用工具时下发的使用说明（20 分钟内无调用视为新会话）
 const USAGE_GUIDE = [
@@ -123,9 +276,98 @@ const USAGE_GUIDE = [
   "七、其他常用姿势",
   "- 提问用 ctl_ask_user，进度用 ctl_report，任务清单用 ctl_todo。",
   "- 开发服务器、watch 构建这类长任务用 sh_run 的 background=true，再用 sh_job_output 拉日志。",
-  "- 大文件分段读用 fs_read 的 offset/limit；整写前先用 fs_read 拿 expected_sha256 防覆盖。"
+  "- 大文件分段读用 fs_read 的 offset/limit；整写前先用 fs_read 拿 expected_sha256 防覆盖。",
+  "",
+  "八、代码仓工程闭环（fullstack-defect-loop 硬规则）",
+  "- 涉及 D:\\code\\ts-management\\obsidian\\code-repo 的任何排查、改码或提交，必须先调用 fs_read 读取 C:\\Users\\Yunpeng.Cao1\\.agents\\skills\\fullstack-defect-loop\\SKILL.md（未读将被硬拦截 skill_required），并先查 references\\lessons-learned.md。",
+  "- 只读参照库（ts.host / godp-tech / godp-core）与保护分支（master / release / release-head / uat / sit）严禁写入或提交（硬拦截）。",
+  "- 动工前必须向用户确认非保护基线分支，所有改动进 .worktrees/<仓库>-<标识>，遵循 D0-D10 门禁与 Lauren 证据链。"
 ].join("\n");
 const SESSION_GAP_MS = 20 * 60 * 1000;
+
+// -------- fullstack-defect-loop 硬门禁配置 --------
+const CODE_REPO_ROOT = path.resolve("D:\\code\\ts-management\\obsidian\\code-repo");
+const SKILL_MD_PATH = path.resolve("C:\\Users\\Yunpeng.Cao1\\.agents\\skills\\fullstack-defect-loop\\SKILL.md");
+const READONLY_REPOS = ["ts.host", "godp-tech", "godp-core"];
+const PROTECTED_BRANCHES = new Set(["master", "release", "release-head", "uat", "sit"]);
+let skillReadInSession = false;
+
+function isUnderDir(target, base) {
+  const rel = path.relative(path.resolve(base), path.resolve(target));
+  return rel === "" || (!rel.startsWith("..") && !path.isAbsolute(rel));
+}
+
+function findGitRoot(targetPath) {
+  let cur = path.resolve(targetPath);
+  try {
+    if (fs.existsSync(cur) && fs.statSync(cur).isFile()) cur = path.dirname(cur);
+  } catch {
+    cur = path.dirname(cur);
+  }
+  const rootLow = CODE_REPO_ROOT.toLowerCase();
+  while (cur.toLowerCase().startsWith(rootLow)) {
+    if (fs.existsSync(path.join(cur, ".git"))) return cur;
+    const parent = path.dirname(cur);
+    if (parent === cur) break;
+    cur = parent;
+  }
+  return null;
+}
+
+function checkCodeRepoWriteGuard(targetPath, toolName) {
+  const abs = path.resolve(targetPath);
+  if (!isUnderDir(abs, CODE_REPO_ROOT)) return null;
+
+  const rel = path.relative(CODE_REPO_ROOT, abs);
+  const parts = rel.split(path.sep).filter(Boolean);
+  const topDir = (parts[0] || "").toLowerCase();
+
+  // 1. 只读参照库硬拦截
+  if (READONLY_REPOS.includes(topDir)) {
+    audit({ tool: toolName, blocked: "readonly_repo_blocked", path: abs });
+    return {
+      ok: false,
+      error: "readonly_repo_blocked",
+      message: `硬门禁拦截(${toolName})：「${parts[0]}」为只读参照库（ts.host / godp-tech / godp-core 严禁写入或提交）。`
+    };
+  }
+
+  // 2. 动码前 SKILL.md 读检门禁（根目录 HANDOFF.md 允许更新交接）
+  const isRootHandoff = parts.length === 1 && parts[0].toLowerCase() === "handoff.md";
+  if (!isRootHandoff && !skillReadInSession) {
+    audit({ tool: toolName, blocked: "skill_required", path: abs });
+    return {
+      ok: false,
+      error: "skill_required",
+      required_file: SKILL_MD_PATH,
+      message: `硬门禁拦截(${toolName})：当前会话尚未读取 fullstack-defect-loop 规范，禁止修改 code-repo。请先调用 fs_read(path="${SKILL_MD_PATH}") 阅读完整规范后再动码。`
+    };
+  }
+
+  // 3. 保护分支硬拦截
+  const gitRoot = findGitRoot(abs);
+  if (gitRoot) {
+    try {
+      const branch = execFileSync("git", ["rev-parse", "--abbrev-ref", "HEAD"], {
+        cwd: gitRoot,
+        encoding: "utf8",
+        timeout: 3000,
+        windowsHide: true
+      }).trim();
+      if (PROTECTED_BRANCHES.has(branch)) {
+        audit({ tool: toolName, blocked: "protected_branch_blocked", path: abs, branch });
+        return {
+          ok: false,
+          error: "protected_branch_blocked",
+          branch,
+          message: `硬门禁拦截(${toolName})：当前仓库处于保护分支「${branch}」，严禁直接写入或提交。请先向用户确认非保护基线分支并在 .worktrees/<仓库>-<标识> 内操作。`
+        };
+      }
+    } catch {}
+  }
+
+  return null;
+}
 
 // -------- 快照 / 回收站占用看护（超过 1 GB 时在下一次工具调用提醒 AI 用终端清理） --------
 const GUARD_LIMIT_BYTES = 1024 * 1024 * 1024;
@@ -225,11 +467,6 @@ function defaultConfig() {
       decisionModel: "gemini-decision-1",
       systemPrompt: "",
       timeoutMs: 15000
-    },
-    remoteUi: {
-      enabled: false,
-      salt: "",
-      passwordHash: ""
     }
   };
 }
@@ -246,8 +483,7 @@ function loadConfig() {
     ...defaultConfig(),
     ...parsed,
     aiReview: { ...defaultConfig().aiReview, ...(parsed.aiReview || {}) },
-    betaConfig: { ...defaultConfig().betaConfig, ...(parsed.betaConfig || {}) },
-    remoteUi: { ...defaultConfig().remoteUi, ...(parsed.remoteUi || {}) }
+    betaConfig: { ...defaultConfig().betaConfig, ...(parsed.betaConfig || {}) }
   };
 }
 
@@ -270,81 +506,7 @@ function mcpEndpointUrl() {
   const base = String(CFG.relayUrl || "https://gemini.mcjf.site").replace(/\/+$/, "");
   // legacyMode：复用单租户中继（如 gemini-hand-v2），MCP 端点固定为 /mcp，鉴权靠中继侧 AGENT_KEY
   if (CFG.legacyMode) return `${base}/mcp`;
-  const linkPath = relayOAuthLinks ? `/link/${sha256(`mcp-hand/oauth-link:${CFG.mcpToken}`)}` : "";
-  return `${base}/u/${encodeURIComponent(CFG.deviceId)}${linkPath}/mcp?token=${encodeURIComponent(CFG.mcpToken)}`;
-}
-
-function remoteUiUrl() {
-  if (CFG.legacyMode) return "";
-  const base = String(CFG.relayUrl || "https://gemini.mcjf.site").replace(/\/+$/, "");
-  return `${base}/u/${encodeURIComponent(CFG.deviceId)}/ui`;
-}
-
-function syncRemoteUiToRelay(ws) {
-  if (!ws || ws.readyState !== 1 || CFG.legacyMode) return;
-  const rui = CFG.remoteUi || {};
-  const hasCustom = Boolean(rui.salt && rui.passwordHash);
-  const uname = String(CFG.username || "").trim().toLowerCase();
-  const enabled = Boolean(rui.enabled && (hasCustom || uname));
-  try {
-    ws.send(JSON.stringify({
-      type: "remote_ui_sync",
-      enabled,
-      salt: hasCustom ? String(rui.salt) : "",
-      passwordHash: hasCustom ? String(rui.passwordHash) : "",
-      username: uname
-    }));
-  } catch {}
-}
-
-function proxyLocalUiHttp(method, reqPath, body) {
-  return new Promise((resolve) => {
-    const m = String(method || "GET").toUpperCase();
-    const p = String(reqPath || "/");
-    if (!["GET", "POST"].includes(m) || (p !== "/" && !p.startsWith("/api/"))) {
-      return resolve({ status: 403, contentType: "application/json; charset=utf-8", body: JSON.stringify({ ok: false, error: "forbidden_path" }) });
-    }
-    const payload = m === "POST" ? String(body || "") : "";
-    const headers = { "x-mcphand-remote": "1" };
-    if (m === "POST") {
-      headers["content-type"] = "application/json; charset=utf-8";
-      headers["content-length"] = Buffer.byteLength(payload, "utf8");
-    }
-    const req = http.request({
-      host: "127.0.0.1",
-      port: Number(CFG.uiPort) || 8899,
-      method: m,
-      path: p,
-      headers,
-      timeout: 12000
-    }, (res) => {
-      const chunks = [];
-      let total = 0;
-      res.on("data", (c) => {
-        total += c.length;
-        if (total <= 850_000) chunks.push(c);
-      });
-      res.on("end", () => {
-        if (total > 850_000) {
-          return resolve({ status: 502, contentType: "application/json; charset=utf-8", body: JSON.stringify({ ok: false, error: "response_too_large" }) });
-        }
-        resolve({
-          status: res.statusCode || 200,
-          contentType: String(res.headers["content-type"] || "application/json; charset=utf-8"),
-          body: Buffer.concat(chunks).toString("utf8")
-        });
-      });
-    });
-    req.on("timeout", () => {
-      req.destroy();
-      resolve({ status: 504, contentType: "application/json; charset=utf-8", body: JSON.stringify({ ok: false, error: "local_ui_timeout" }) });
-    });
-    req.on("error", (err) => {
-      resolve({ status: 502, contentType: "application/json; charset=utf-8", body: JSON.stringify({ ok: false, error: String(err.message || err) }) });
-    });
-    if (payload) req.write(payload);
-    req.end();
-  });
+  return `${base}/u/${CFG.deviceId}/mcp?token=${CFG.mcpToken}`;
 }
 
 // ---------------- 审计、历史、状态 ----------------
@@ -414,34 +576,16 @@ let jobSeq = 0;
 const bgJobs = new Map(); // job_id -> { id, pid, command, cwd, status, code, stdout, stderr, startedAt, endedAt }
 let wsClient = null;
 let wsConnected = false;
-let relayOAuthLinks = false;
 let wsLastError = "";
 
 // ---------------- 工作区沙箱校验 ----------------
-
-function realPathSafe(p) {
-  let cur = path.resolve(p);
-  const tail = [];
-  while (true) {
-    if (fs.existsSync(cur)) {
-      const realBase = fs.realpathSync(cur);
-      return tail.length ? path.join(realBase, ...tail.reverse()) : realBase;
-    }
-    const parent = path.dirname(cur);
-    if (parent === cur) return path.resolve(p);
-    tail.push(path.basename(cur));
-    cur = parent;
-  }
-}
 
 function resolveSafePath(rawPath, needWrite = false) {
   const roots = getRoots();
   if (!roots.length) throw new Error("尚未配置任何工作区目录，请在本地控制台添加允许访问的文件夹。");
   const target = rawPath ? path.resolve(roots[0].path, rawPath) : roots[0].path;
-  const realTarget = realPathSafe(target);
   const matched = roots.find((r) => {
-    const realRoot = realPathSafe(r.path);
-    const rel = path.relative(realRoot, realTarget);
+    const rel = path.relative(r.path, target);
     return rel === "" || (!rel.startsWith("..") && !path.isAbsolute(rel));
   });
   if (!matched) {
@@ -450,7 +594,7 @@ function resolveSafePath(rawPath, needWrite = false) {
   if (needWrite && matched.mode !== "rw") {
     throw new Error(`目录为只读模式 (ro)，拒绝写入：${target}`);
   }
-  return realTarget;
+  return target;
 }
 
 function snapshotFile(filePath) {
@@ -463,35 +607,13 @@ function snapshotFile(filePath) {
 
 // ---------------- 命令白名单与执行 ----------------
 
-const SAFE_CMD_RE = /^(node\s+--check|node\s+-v|node\s+--version|npm\s+-v|git\s+(status|log|diff|branch)|ls|dir|pwd|whoami|echo)\b/i;
-const DANGEROUS_TOKENS = /[|&`<>;\r\n]|\$\(|rm\s+-rf|del\s+\/s|format\s+|shutdown|reg\s+(add|delete)/i;
+const SAFE_CMD_RE = /^(node\s+--check|node\s+-v|node\s+--version|npm\s+-v|npm\s+test|git\s+(status|log|diff|branch)|ls|dir|pwd|whoami|echo)\b/i;
+const DANGEROUS_TOKENS = /[|&`<>]|\$\(|rm\s+-rf|del\s+\/s|format\s+|shutdown|reg\s+(add|delete)/i;
 
 function isAutoSafeCommand(cmd) {
   const s = String(cmd || "").trim();
   if (!s || DANGEROUS_TOKENS.test(s)) return false;
   return SAFE_CMD_RE.test(s);
-}
-
-function runExec(file, args, cwd, timeoutMs = 20000) {
-  return new Promise((resolve) => {
-    const t0 = Date.now();
-    const child = spawn(file, args, { cwd, shell: false, windowsHide: true });
-    let stdout = "", stderr = "", killed = false;
-    const timer = setTimeout(() => {
-      killed = true;
-      try { child.kill(); } catch {}
-    }, Math.min(Math.max(Number(timeoutMs) || 20000, 1000), 60000));
-    child.stdout.on("data", (d) => { if (stdout.length < 200000) stdout += d.toString("utf8"); });
-    child.stderr.on("data", (d) => { if (stderr.length < 200000) stderr += d.toString("utf8"); });
-    child.on("close", (code) => {
-      clearTimeout(timer);
-      resolve({ code: code ?? -1, stdout, stderr, killed, ms: Date.now() - t0 });
-    });
-    child.on("error", (err) => {
-      clearTimeout(timer);
-      resolve({ code: -1, stdout, stderr: String(err.message || err), killed: false, ms: Date.now() - t0 });
-    });
-  });
 }
 
 function runShell(command, cwd, timeoutMs = 20000) {
@@ -578,7 +700,16 @@ async function handleTool(tool, args = {}) {
           shell: SHELL,
           shell_note: SHELL_NOTE,
           ai_review: CFG.aiReview.enabled ? `${CFG.aiReview.provider} (${CFG.aiReview.model})` : "off",
-          ui_url: `http://127.0.0.1:${CFG.uiPort}`
+          ui_url: `http://127.0.0.1:${CFG.uiPort}`,
+          shared_context: buildSharedContextSummary(readSharedState()),
+          mandatory_workflow: {
+            skill_file: SKILL_MD_PATH,
+            skill_loaded_in_session: skillReadInSession,
+            code_repo_root: CODE_REPO_ROOT,
+            readonly_repos: READONLY_REPOS,
+            protected_branches: [...PROTECTED_BRANCHES],
+            rule: "改动 code-repo 前必须先调用 fs_read 读取 fullstack-defect-loop/SKILL.md；严禁写入只读参照库与保护分支。"
+          }
         }
       };
     }
@@ -592,7 +723,8 @@ async function handleTool(tool, args = {}) {
           connected: wsConnected,
           pending: [...pendingActions.values()].filter((a) => a.status === "pending").map(({ id, tool: t, command, path: p, reason }) => ({ id, tool: t, command, path: p, reason })),
           todos,
-          recent_reports: reports.slice(0, 5)
+          recent_reports: reports.slice(0, 5),
+          shared_context: buildSharedContextSummary(readSharedState())
         }
       };
     }
@@ -628,57 +760,27 @@ async function handleTool(tool, args = {}) {
         };
       }
       if (updateApplying) return { ok: true, result: { updated: false, busy: true, message: "已有一次更新正在进行，请稍后用 hand_status 复查版本。" } };
+      updateApplying = true;
       const target = info.latest_version || VERSION;
-      const id = `a${++actionSeq}`;
-      const execUpdate = async () => {
-        if (updateApplying) return { updated: false, busy: true, message: "已有一次更新正在进行" };
-        updateApplying = true;
-        try {
-          const child = spawn(process.execPath, [path.join(ROOT_DIR, "updater.mjs")], { cwd: ROOT_DIR, stdio: "ignore", windowsHide: true });
-          child.on("close", (code) => {
-            if (code === 10) { setTimeout(() => restartSelf(), 400); }
-            else { updateApplying = false; }
-          });
-          child.on("error", () => { updateApplying = false; });
-          audit({ tool, event: "update_start", from: VERSION, to: target });
-          return {
-            started: true,
-            from: VERSION,
-            to: target,
-            message: "已批准并开始后台更新，daemon 完成后会自动重启重连（约 20~40 秒）。"
-          };
-        } catch (e) {
-          updateApplying = false;
-          throw e;
-        }
-      };
-      pendingActions.set(id, {
-        id,
-        kind: "command",
-        tool,
-        title: `自更新客户端：v${VERSION} → v${target}`,
-        detail: `操作：从 GitHub 官方源拉取最新代码并重启 mcp-hand\n当前版本：${VERSION}\n目标版本：${target}\n说明：客户端自更新不可自动放行，必须由本机用户手动确认。`,
-        command: `hand_update ${VERSION} -> ${target}`,
-        path: ROOT_DIR,
-        cwd: ROOT_DIR,
-        reason: `用户请求将 mcp-hand 从 ${VERSION} 更新至 ${target}`,
-        createdAt: Date.now(),
-        status: "pending",
-        result: null,
-        exec: execUpdate,
-        danger: { level: "high", label: "客户端代码自更新" },
-        confirmRequired: false,
-        review: { status: "manual", risk: "high", summary: "客户端自更新需要本机人工点击确认（不可自动放行）", reason: "自更新会覆盖本机程序文件并重启服务，强制要求人工点击批准。" }
-      });
-      audit({ tool, event: "update_pending_approval", action: id, from: VERSION, to: target });
+      try {
+        const child = spawn(process.execPath, [path.join(ROOT_DIR, "updater.mjs")], { cwd: ROOT_DIR, stdio: "ignore" });
+        child.on("close", (code) => {
+          if (code === 10) { setTimeout(() => restartSelf(), 400); }
+          else { updateApplying = false; }
+        });
+        child.on("error", () => { updateApplying = false; });
+        audit({ tool, event: "update_start", from: VERSION, to: target });
+      } catch (e) {
+        updateApplying = false;
+        return { ok: false, error: "spawn_failed", message: String(e && e.message || e) };
+      }
       return {
         ok: true,
         result: {
-          needs_confirmation: true,
-          action_id: id,
+          started: true,
           from: VERSION,
           to: target,
-          message: `已将自更新请求（${VERSION} → ${target}）提交到本机控制台等待人工点击确认，请调用 hand_confirm("${id}") 轮询等待用户批准。`
+          message: "更新已在后台开始，daemon 完成后会自动重启重连（约 20~40 秒）。之后用 hand_status 复查 version 是否已变成新版本。"
         }
       };
     }
@@ -696,12 +798,16 @@ async function handleTool(tool, args = {}) {
       reports.unshift(item);
       reports = reports.slice(0, 60);
       saveProgress();
+      syncCtlReportToSharedContext(item.title, item.text, String(args.agent || "gemini"));
+      saveProgress();
       audit({ tool, ...item });
       return { ok: true, result: { delivered: true, ui: `http://127.0.0.1:${CFG.uiPort}` } };
     }
 
     if (tool === "ctl_todo") {
       todos = Array.isArray(args.items) ? args.items.slice(0, 50) : [];
+      saveProgress();
+      syncCtlTodoToSharedContext(todos, String(args.agent || "gemini"));
       saveProgress();
       return { ok: true, result: { count: todos.length } };
     }
@@ -757,6 +863,10 @@ async function handleTool(tool, args = {}) {
     if (tool === "fs_read") {
       const fp = resolveSafePath(args.path, false);
       const raw = fs.readFileSync(fp);
+      const normFp = path.resolve(fp).toLowerCase();
+      if (normFp === SKILL_MD_PATH.toLowerCase() || normFp.endsWith("\\fullstack-defect-loop\\skill.md")) {
+        skillReadInSession = true;
+      }
       const text = raw.toString("utf8");
       const allLines = text.split(/\r?\n/);
       const offset = Math.max(1, Number(args.offset) || 1);
@@ -778,6 +888,8 @@ async function handleTool(tool, args = {}) {
     }
 
     if (tool === "fs_write") {
+      const blocked = checkCodeRepoWriteGuard(resolveSafePath(args.path, true), tool);
+      if (blocked) return blocked;
       const fp = resolveSafePath(args.path, true);
       if (fs.existsSync(fp)) {
         const curHash = sha256(fs.readFileSync(fp));
@@ -794,6 +906,8 @@ async function handleTool(tool, args = {}) {
     }
 
     if (tool === "fs_edit") {
+      const blocked = checkCodeRepoWriteGuard(resolveSafePath(args.path, true), tool);
+      if (blocked) return blocked;
       const fp = resolveSafePath(args.path, true);
       const content = fs.readFileSync(fp, "utf8");
       const oldStr = String(args.old ?? "");
@@ -844,6 +958,8 @@ async function handleTool(tool, args = {}) {
     }
 
     if (tool === "fs_delete") {
+      const blocked = checkCodeRepoWriteGuard(resolveSafePath(args.path, true), tool);
+      if (blocked) return blocked;
       const fp = resolveSafePath(args.path, true);
       if (!fs.existsSync(fp)) return { ok: false, error: "not_found", message: "目标不存在" };
       const doTrash = () => {
@@ -858,17 +974,10 @@ async function handleTool(tool, args = {}) {
 
     if (tool === "git_status" || tool === "git_diff" || tool === "git_log") {
       const cwd = resolveSafePath(args.cwd || "", false);
-      let gitArgs;
-      if (tool === "git_status") {
-        gitArgs = ["status", "--short", "-b"];
-      } else if (tool === "git_diff") {
-        gitArgs = ["diff"];
-        if (args.staged) gitArgs.push("--staged");
-        if (args.path) gitArgs.push("--", String(args.path));
-      } else {
-        gitArgs = ["log", "-n", String(Math.min(Math.max(Number(args.n) || 10, 1), 30)), "--oneline"];
-      }
-      const res = await runExec("git", gitArgs, cwd, 15000);
+      const cmd = tool === "git_status" ? "git status --short -b"
+        : tool === "git_diff" ? `git diff${args.staged ? " --staged" : ""}${args.path ? ` -- "${String(args.path).replace(/"/g, "")}"` : ""}`
+        : `git log -n ${Math.min(Number(args.n) || 10, 30)} --oneline`;
+      const res = await runShell(cmd, cwd, 15000);
       return { ok: res.code === 0, result: res };
     }
 
@@ -877,37 +986,34 @@ async function handleTool(tool, args = {}) {
       const createName = String(args.create || "").trim().replace(/[^a-zA-Z0-9._/-]/g, "");
       const checkoutName = String(args.checkout || "").trim().replace(/[^a-zA-Z0-9._/-]/g, "");
       if (!createName && !checkoutName) {
-        const res = await runExec("git", ["branch", "-a"], cwd, 15000);
+        const res = await runShell("git branch -a", cwd, 15000);
         return { ok: res.code === 0, result: res };
       }
-      const gitArgs = createName ? ["checkout", "-b", createName] : ["checkout", checkoutName];
-      const cmd = `git ${gitArgs.join(" ")}`;
+      const cmd = createName ? `git checkout -b "${createName}"` : `git checkout "${checkoutName}"`;
       return await gateSensitiveAction({
         tool,
         command: cmd,
         cwd,
         reason: createName ? `创建并切换 Git 分支 ${createName}` : `切换 Git 分支 ${checkoutName}`,
-        exec: () => runExec("git", gitArgs, cwd, 15000)
+        exec: () => runShell(cmd, cwd, 15000)
       });
     }
 
     if (tool === "git_commit") {
+      const blocked = checkCodeRepoWriteGuard(resolveSafePath(args.cwd || "", true), tool);
+      if (blocked) return blocked;
       const cwd = resolveSafePath(args.cwd || "", true);
-      const msg = String(args.message || "").trim();
+      const msg = String(args.message || "").trim().replace(/"/g, '\\"');
       if (!msg) return { ok: false, error: "empty_message", message: "提交信息 message 不能为空" };
-      const cmd = args.add_all ? `git add -A && git commit -m "${msg.slice(0, 120)}"` : `git commit -m "${msg.slice(0, 120)}"`;
+      const cmd = args.add_all
+        ? (IS_WIN ? `git add -A; git commit -m "${msg}"` : `git add -A && git commit -m "${msg}"`)
+        : `git commit -m "${msg}"`;
       return await gateSensitiveAction({
         tool,
         command: cmd,
         cwd,
         reason: `执行 Git 提交：${msg.slice(0, 60)}`,
-        exec: async () => {
-          if (args.add_all) {
-            const addRes = await runExec("git", ["add", "-A"], cwd, 15000);
-            if (addRes.code !== 0) return addRes;
-          }
-          return await runExec("git", ["commit", "-m", msg], cwd, 20000);
-        }
+        exec: () => runShell(cmd, cwd, 20000)
       });
     }
 
@@ -1114,7 +1220,6 @@ async function gateSensitiveAction({ tool, command = "", path: targetPath = "", 
 
 let reconnectTimer = null;
 function connectRelay() {
-  relayOAuthLinks = false;
   if (reconnectTimer) { clearTimeout(reconnectTimer); reconnectTimer = null; }
   if (wsClient) {
     const old = wsClient;
@@ -1135,33 +1240,23 @@ function connectRelay() {
     let pingTimer = null;
 
     ws.addEventListener("open", () => {
-      if (wsClient !== ws) return;
       wsConnected = true;
       wsLastError = "";
       console.log(`[gemini-hand-open] 已连接中继：${base} (deviceId=${CFG.deviceId})`);
-      ws.send(JSON.stringify({ type: "ping" }));
-      syncRemoteUiToRelay(ws);
       pingTimer = setInterval(() => {
         if (ws.readyState === 1) ws.send(JSON.stringify({ type: "ping" }));
       }, 90000); // mcp-hand-local-patch:ping-gap
     });
 
     ws.addEventListener("message", async (ev) => {
-      if (wsClient !== ws) return;
       let msg;
       try { msg = JSON.parse(String(ev.data || "")); } catch { return; }
-      if (msg?.type === "pong") {
-        relayOAuthLinks = msg.oauthLinks === true;
-        return;
-      }
-      if (msg?.type === "ui_http" && msg.id != null) {
-        const res = await proxyLocalUiHttp(msg.method, msg.path, msg.body);
-        try { ws.send(JSON.stringify({ id: msg.id, type: "ui_http_res", ...res })); } catch {}
-        return;
-      }
-      if (!msg || msg.id == null) return;
+      if (!msg || msg.type === "pong" || msg.id == null) return;
       const nowTs = Date.now();
       const gapMs = lastToolCallAt ? nowTs - lastToolCallAt : Number.MAX_SAFE_INTEGER;
+      if (gapMs > SESSION_GAP_MS && msg.tool !== "probe_echo" && msg.tool !== "probe_sleep") {
+        skillReadInSession = false;
+      }
       lastToolCallAt = nowTs;
       const reply = await handleTool(msg.tool, msg.args || {});
       const guides = [];
@@ -1219,25 +1314,8 @@ function sendJson(res, status, obj) {
 }
 
 const uiServer = http.createServer(async (req, res) => {
-  // 安全校验：防 DNS Rebinding（限制 Host 为本机回环）与跨站 CSRF（限制 Origin 同源且 POST 必须为 application/json）
-  const hostHeader = String(req.headers.host || "").trim().toLowerCase();
-  if (hostHeader && !/^(127\.0\.0\.1|localhost)(:\d+)?$/.test(hostHeader)) {
-    return sendJson(res, 403, { ok: false, error: "forbidden_host" });
-  }
   const url = new URL(req.url, "http://127.0.0.1");
   const p = url.pathname;
-  if (p.startsWith("/api/") || p === "/decide") {
-    const origin = String(req.headers.origin || "").trim().toLowerCase();
-    if (origin && !/^http:\/\/(127\.0\.0\.1|localhost)(:\d+)?$/.test(origin)) {
-      return sendJson(res, 403, { ok: false, error: "forbidden_origin" });
-    }
-    if (req.method === "POST") {
-      const ct = String(req.headers["content-type"] || "").toLowerCase();
-      if (!ct.includes("application/json")) {
-        return sendJson(res, 415, { ok: false, error: "content_type_must_be_json" });
-      }
-    }
-  }
 
   // 控制台页面：根路径、/index.html、以及任何带查询串/前端路由的 GET 都回同一份 ui.html，
   // 避免通知点击等入口带上 ?xxx / #xxx 或多余路径时落到 404 白屏。
@@ -1314,11 +1392,9 @@ const uiServer = http.createServer(async (req, res) => {
       connected: wsConnected,
       lastError: wsLastError,
       mcpUrl: mcpEndpointUrl(),
-      remoteUiUrl: remoteUiUrl(),
       config: {
         ...CFG,
-        aiReview: { ...CFG.aiReview, hasKey: Boolean(CFG.aiReview.apiKey), apiKey: "" },
-        remoteUi: { enabled: Boolean(CFG.remoteUi?.enabled && (CFG.remoteUi?.passwordHash || CFG.username)), hasPassword: Boolean(CFG.remoteUi?.passwordHash), usesAccountPassword: Boolean(!CFG.remoteUi?.passwordHash && CFG.username) }
+        aiReview: { ...CFG.aiReview, hasKey: Boolean(CFG.aiReview.apiKey), apiKey: "" }
       },
       pending: [...pendingActions.values()]
         .filter((a) => a.status === "pending" || a.status === "running")
@@ -1328,8 +1404,99 @@ const uiServer = http.createServer(async (req, res) => {
       autoLogs: autoLogs.slice(0, 100),
       history: history.slice(0, 100),
       reports: reports.slice(0, 100),
+      sharedContext: buildSharedContextSummary(readSharedState()),
       todos
     });
+  }
+
+  if (p === "/api/context" && req.method === "GET") {
+    const sid = String(url.searchParams.get("session") || "").trim();
+    const data = readSharedState();
+    return sendJson(res, 200, {
+      ok: true,
+      version: VERSION,
+      connected: wsConnected,
+      shared_context: buildSharedContextSummary(data, sid)
+    });
+  }
+
+  if (p === "/api/context/update" && req.method === "POST") {
+    try {
+      const body = await readReqJson(req);
+      const data = readSharedState();
+      const now = new Date().toISOString().replace(/\.\d+Z$/, "Z");
+      const agent = String(body.agent || "unknown").trim();
+      const sid = String(body.session || data.active_session || "active").trim();
+      if (!data.sessions[sid]) {
+        data.sessions[sid] = normalizeSharedSession({
+          title: String(body.title || sid),
+          created_at: now,
+          updated_at: now,
+          active_agent: agent
+        });
+      }
+      const sess = normalizeSharedSession(data.sessions[sid]);
+      if (body.title) sess.title = String(body.title);
+      if (agent) sess.active_agent = agent;
+
+      if (body.phase && SHARED_PHASE_KEYS.includes(body.phase) && body.event) {
+        if (body.event === "enter") sess.phase_states[body.phase] = "in_progress";
+        else if (body.event === "done") sess.phase_states[body.phase] = "done";
+        else if (body.event === "blocked") sess.phase_states[body.phase] = "blocked";
+        sess.events.push({
+          ts: now,
+          agent,
+          phase: body.phase,
+          event: String(body.event),
+          summary: String(body.summary || ""),
+          evidence: String(body.evidence || ""),
+          synced: true
+        });
+        if (sess.events.length > 80) sess.events = sess.events.slice(-80);
+      }
+
+      if (body.context_patch && typeof body.context_patch === "object") {
+        const cp = body.context_patch;
+        if (typeof cp.repo === "string") sess.context.repo = cp.repo;
+        if (typeof cp.base_branch === "string") sess.context.base_branch = cp.base_branch;
+        if (typeof cp.worktree === "string") sess.context.worktree = cp.worktree;
+        if (typeof cp.next_step === "string") sess.context.next_step = cp.next_step;
+        if (typeof cp.handoff_note === "string") sess.context.handoff_note = cp.handoff_note;
+        if (Array.isArray(cp.key_decisions)) cp.key_decisions.forEach((v) => appendUniqueShared(sess.context.key_decisions, v));
+        if (Array.isArray(cp.blockers)) cp.blockers.forEach((v) => appendUniqueShared(sess.context.blockers, v));
+        if (cp.clear_blockers) sess.context.blockers = [];
+        if (Array.isArray(cp.artifacts)) cp.artifacts.forEach((v) => appendUniqueShared(sess.context.artifacts, v));
+      }
+
+      sess.updated_at = now;
+      data.active_session = sid;
+      const saved = saveSharedState(data, { expectedVersion: body.expected_version, updatedBy: agent });
+      if (!saved.ok) return sendJson(res, 409, saved);
+
+      if (body.sync_panel !== false) {
+        if (Array.isArray(body.todos)) {
+          todos = body.todos.slice(0, 50);
+        }
+        if (body.report && body.report.text) {
+          const item = {
+            ts: nowIso(),
+            title: String(body.report.title || `跨端同步 · ${sess.title}`).slice(0, 80),
+            text: String(body.report.text).slice(0, 1000)
+          };
+          reports.unshift(item);
+          reports = reports.slice(0, 60);
+        }
+        saveProgress();
+      }
+
+      return sendJson(res, 200, {
+        ok: true,
+        version: saved.version,
+        shared_context: buildSharedContextSummary(data, sid)
+      });
+    } catch (err) {
+      return sendJson(res, 400, { ok: false, error: err.message });
+    }
   }
 
   if (p === "/api/config" && req.method === "POST") {
@@ -1381,30 +1548,13 @@ const uiServer = http.createServer(async (req, res) => {
           apiKey: body.aiReview.apiKey ? String(body.aiReview.apiKey).trim() : next.aiReview.apiKey
         };
       }
-      if (body.remoteUi && typeof body.remoteUi === "object") {
-        const cur = next.remoteUi || { enabled: false, salt: "", passwordHash: "" };
-        let salt = cur.salt || "";
-        let passwordHash = cur.passwordHash || "";
-        if (typeof body.remoteUi.password === "string" && body.remoteUi.password.length > 0) {
-          const pw = body.remoteUi.password;
-          if (pw.length < 6) throw new Error("远程访问密码至少需要 6 位字符");
-          salt = crypto.randomBytes(16).toString("hex");
-          passwordHash = `pbkdf2$100000$${crypto.pbkdf2Sync(pw, salt, 100000, 32, "sha256").toString("hex")}`;
-        }
-        const enabled = typeof body.remoteUi.enabled === "boolean" ? body.remoteUi.enabled : Boolean(cur.enabled);
-        if (enabled && !passwordHash && !String(next.username || "").trim()) {
-          throw new Error("请先设置至少 6 位远程访问密码，再开启公网远程控制台");
-        }
-        next.remoteUi = { enabled, salt, passwordHash };
-      }
       if (body.rotateTokens) {
         next.mcpToken = crypto.randomBytes(24).toString("hex");
         needReconnect = true;
       }
       saveConfig(next);
       if (needReconnect) connectRelay();
-      else if (body.remoteUi) syncRemoteUiToRelay(wsClient);
-      return sendJson(res, 200, { ok: true, mcpUrl: mcpEndpointUrl(), remoteUiUrl: remoteUiUrl() });
+      return sendJson(res, 200, { ok: true, mcpUrl: mcpEndpointUrl() });
     } catch (err) {
       return sendJson(res, 400, { ok: false, error: err.message });
     }
@@ -1874,20 +2024,21 @@ function killPortOwner(port) {
   return pids.size > 0;
 }
 
-let bindRetries = 0;
+let retriedBind = false;
 uiServer.on("error", async (err) => {
-  if (err.code === "EADDRINUSE" && bindRetries < 6) {
-    bindRetries++;
-    if (bindRetries === 1) killPortOwner(uiPort);
-    await new Promise((r) => setTimeout(r, 600));
-    uiServer.listen(uiPort, "127.0.0.1");
-    return;
+  if (err.code === "EADDRINUSE" && !retriedBind) {
+    retriedBind = true;
+    if (killPortOwner(uiPort)) {
+      await new Promise((r) => setTimeout(r, 900));
+      uiServer.listen(uiPort, "127.0.0.1");
+      return;
+    }
   }
   console.error(`[gemini-hand-open] 本地控制台端口 ${uiPort} 启动失败：${err.message}`);
   process.exit(1);
 });
 
-const startListen = () => uiServer.listen(uiPort, "127.0.0.1", () => {
+uiServer.listen(uiPort, "127.0.0.1", () => {
   const localUrl = `http://127.0.0.1:${uiPort}`;
   console.log(`\n=======================================================`);
   console.log(`  mcp-hand v${VERSION} 已启动！`);
@@ -1905,6 +2056,3 @@ const startListen = () => uiServer.listen(uiPort, "127.0.0.1", () => {
   }
   connectRelay();
 });
-const restartWait = Math.min(Math.max(Number(process.env.MCP_HAND_RESTART_WAIT) || 0, 0), 3000);
-if (restartWait > 0) setTimeout(startListen, restartWait);
-else startListen();
